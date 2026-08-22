@@ -7,6 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- **EKS — experimental EKS Anywhere backend** — set `EKS_BACKEND=eksanywhere` and `CreateCluster` provisions a real [EKS Anywhere](https://anywhere.eks.amazonaws.com) cluster via the Cluster API Docker provider instead of a single k3s container: an `eksctl-anywhere` helper container drives the host Docker engine (bootstrap kind cluster + workload cluster with Cilium), the generated kubeconfig's server URL and CA feed `DescribeCluster`, and `DeleteCluster` runs the EKS-A delete flow plus a name-based sweep of child containers. The requested Kubernetes version degrades to the nearest version EKS-A actually ships (e.g. `1.30` → floor of the supported set); IdP associate/disassociate marks configs ACTIVE without a restart (runtime OIDC flags are a k3s-only mechanism); no ECR registry mirror on this backend yet. Heavy by design — minutes per cluster, official admin-machine requirement 4 CPU / 16 GB RAM / 30 GB disk. Default backend remains k3s; Docker-unavailable and provision-failure paths keep the existing mock fallback.
+
 ## [1.4.21] — 2026-08-20
 
 ### Added

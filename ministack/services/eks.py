@@ -2,8 +2,10 @@
 EKS Service Emulator.
 REST/JSON protocol — /clusters/* and /clusters/*/node-groups/* paths.
 
-CreateCluster spawns a k3s Docker container providing a real Kubernetes
-API server. DeleteCluster stops and removes it.
+CreateCluster spawns a real Kubernetes backend per cluster — a single k3s
+server container by default, or eksctl-anywhere via the Cluster API Docker
+provider with EKS_BACKEND=eksanywhere (experimental). DeleteCluster stops and
+removes it.
 
 Supports:
   Clusters:   CreateCluster, DescribeCluster, ListClusters, DeleteCluster
@@ -36,6 +38,7 @@ from ministack.core.responses import (
     get_region,
     new_uuid,
 )
+from ministack.services import eks_anywhere
 
 logger = logging.getLogger("eks")
 
@@ -49,6 +52,12 @@ _MINISTACK_HOST = os.environ.get("MINISTACK_HOST", "localhost")
 EKS_K3S_IMAGE = os.environ.get("EKS_K3S_IMAGE", "rancher/k3s:v1.31.4-k3s1")
 EKS_BASE_PORT = int(os.environ.get("EKS_BASE_PORT", "16443"))
 DOCKER_NETWORK = os.environ.get("DOCKER_NETWORK", "")
+
+# Backend selection: "k3s" (default) spawns a single k3s server container per
+# cluster; "eksanywhere"/"eks-anywhere" runs eksctl-anywhere via the Cluster
+# API Docker provider (experimental — see services/eks_anywhere.py + README).
+EKS_BACKEND = os.environ.get("EKS_BACKEND", "k3s").strip().lower()
+_EKS_ANYWHERE_BACKEND = EKS_BACKEND in ("eksanywhere", "eks-anywhere")
 
 
 try:
@@ -132,6 +141,10 @@ def _get_oidc_keypair():
 
 
 def reset():
+    if _EKS_ANYWHERE_BACKEND:
+        eks_anywhere.teardown_all(_get_docker(), [c["name"] for _k, c in _clusters.all_items()])
+    else:
+        _stop_all_k3s()
     _clusters.clear()
     _nodegroups.clear()
     _addons.clear()
@@ -140,7 +153,6 @@ def reset():
     _tags.clear()
     _idp_configs.clear()
     _port_counter[0] = EKS_BASE_PORT
-    _stop_all_k3s()
 
 
 def get_state():
@@ -625,6 +637,23 @@ def _create_cluster(body):
             cluster["status"] = "ACTIVE"
             logger.info("EKS: Docker unavailable — cluster %s created without k3s backend", name)
             return
+        if _EKS_ANYWHERE_BACKEND:
+            try:
+                result = eks_anywhere.provision(client, name=name, region=region, requested_version=version)
+                cluster["_docker_id"] = result["docker_id"]
+                cluster["endpoint"] = result["endpoint"]
+                cluster["certificateAuthority"]["data"] = result["ca_data"]
+                # DescribeCluster must reflect the version actually creatable
+                # on EKS Anywhere (its supported set differs from real EKS).
+                if result.get("kubernetes_version"):
+                    cluster["version"] = result["kubernetes_version"]
+            except Exception as e:
+                logger.warning("EKS: failed to start EKS Anywhere for %s — falling back to mock: %s", name, e)
+                cluster["certificateAuthority"]["data"] = base64.b64encode(b"MOCK-CA-CERTIFICATE").decode()
+                cluster["endpoint"] = f"https://{_MINISTACK_HOST}:{port}"
+            finally:
+                cluster["status"] = "ACTIVE"
+            return
         ms_network = None
         try:
             ms_network = _get_ministack_network(client)
@@ -673,18 +702,21 @@ def _delete_cluster(name):
     if not cluster:
         return _error(404, "ResourceNotFoundException", f"No cluster found for name: {name}.")
 
-    # Stop k3s container
-    container_id = cluster.get("_docker_id")
-    if container_id:
-        client = _get_docker()
-        if client:
-            try:
-                c = client.containers.get(container_id)
-                c.stop(timeout=5)
-                c.remove(v=True, force=True)
-                logger.info("EKS: stopped k3s container for %s", name)
-            except Exception as e:
-                logger.warning("EKS: failed to stop k3s for %s: %s", name, e)
+    if _EKS_ANYWHERE_BACKEND:
+        eks_anywhere.delete(_get_docker(), name)
+    else:
+        # Stop k3s container
+        container_id = cluster.get("_docker_id")
+        if container_id:
+            client = _get_docker()
+            if client:
+                try:
+                    c = client.containers.get(container_id)
+                    c.stop(timeout=5)
+                    c.remove(v=True, force=True)
+                    logger.info("EKS: stopped k3s container for %s", name)
+                except Exception as e:
+                    logger.warning("EKS: failed to stop k3s for %s: %s", name, e)
 
     # Delete all nodegroups in this cluster
     ng_keys = [k for k in _nodegroups if k.startswith(f"{name}/")]
@@ -1112,6 +1144,18 @@ def _restart_k3s(cluster_name, oidc_args=None, idp_cfg_refs=None):
     def _mark_idp_active():
         for cfg in idp_cfg_refs:
             cfg["status"] = "ACTIVE"
+
+    if _EKS_ANYWHERE_BACKEND:
+        # eksctl-anywhere has no cheap restart path (a k3s-only mechanism for
+        # injecting runtime OIDC flags). IdP state is metadata here: mark the
+        # configs ACTIVE without touching any containers.
+        logger.info(
+            "EKS: EKS Anywhere backend — marking %s IdP configs ACTIVE without cluster restart",
+            cluster_name,
+        )
+        for cfg in idp_cfg_refs:
+            cfg["status"] = "ACTIVE"
+        return
 
     def _bg_restart():
         ms_network = None

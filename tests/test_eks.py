@@ -1359,3 +1359,187 @@ def test_eks_restore_state_normalizes_endpoint_to_localhost():
         assert restored["status"] == "ACTIVE"  # endpoint stays non-empty for ACTIVE
     finally:
         eks_mod.reset()
+
+# ---------------------------------------------------------------------------
+# EKS Anywhere backend (experimental, EKS_BACKEND=eksanywhere)
+# ---------------------------------------------------------------------------
+
+def test_eksa_backend_env_normalization(monkeypatch):
+    """EKS_BACKEND accepts eksanywhere / eks-anywhere; anything else stays k3s."""
+    import importlib
+
+    from ministack.services import eks as eks_mod
+
+    monkeypatch.setenv("EKS_BACKEND", "eks-anywhere")
+    importlib.reload(eks_mod)
+    try:
+        assert eks_mod._EKS_ANYWHERE_BACKEND is True
+    finally:
+        monkeypatch.setenv("EKS_BACKEND", "k3s")
+        importlib.reload(eks_mod)
+    assert eks_mod._EKS_ANYWHERE_BACKEND is False
+
+
+def test_eksa_map_kubernetes_version_nearest_supported():
+    """Unsupported EKS versions degrade to the nearest creatable EKS-A version
+    instead of failing CreateCluster: highest <= requested, else the floor."""
+    from ministack.services import eks_anywhere as eksa
+
+    assert eksa.map_kubernetes_version("1.33") == "1.33"
+    assert eksa.map_kubernetes_version("1.30") == eksa.SUPPORTED_K8S_VERSIONS[0]  # below floor
+    assert eksa.map_kubernetes_version("1.36") == eksa.SUPPORTED_K8S_VERSIONS[-1]  # above ceiling
+    assert eksa.map_kubernetes_version("1.34") == "1.34"
+
+
+def test_eksa_cluster_config_yaml_shape():
+    """The generated spec matches the documented minimal Docker-provider config."""
+    import yaml
+
+    from ministack.services import eks_anywhere as eksa
+
+    docs = list(yaml.safe_load_all(eksa.cluster_config_yaml("mgmt", "1.33")))
+    assert len(docs) == 2  # Cluster + DockerDatacenterConfig
+    cfg = docs[0]
+    assert cfg["apiVersion"] == "anywhere.eks.amazonaws.com/v1alpha1"
+    assert cfg["kind"] == "Cluster"
+    assert cfg["metadata"]["name"] == "mgmt"
+    assert cfg["spec"]["kubernetesVersion"] == "1.33"
+    assert cfg["spec"]["datacenterRef"] == {"kind": "DockerDatacenterConfig", "name": "mgmt"}
+    assert cfg["spec"]["managementCluster"] == {"name": "mgmt"}
+    assert cfg["spec"]["controlPlaneConfiguration"] == {"count": 1}
+
+
+def test_eksa_resolve_binary_url_from_manifest():
+    """The release manifest's latestVersion selects the linux amd64 tarball."""
+    from ministack.services import eks_anywhere as eksa
+
+    manifest = """
+spec:
+  latestVersion: v0.21.0
+  releases:
+    - version: v0.20.1
+      eksABinary:
+        linux:
+          uri: https://example.com/eksctl-anywhere-v0.20.1-linux-amd64.tar.gz
+    - version: v0.21.0
+      eksABinary:
+        linux:
+          uri: https://example.com/eksctl-anywhere-v0.21.0-linux-amd64.tar.gz
+"""
+    assert (
+        eksa.resolve_binary_url(manifest)
+        == "https://example.com/eksctl-anywhere-v0.21.0-linux-amd64.tar.gz"
+    )
+
+
+def test_eksa_parse_kubeconfig():
+    """endpoint + CA come straight from the generated kubeconfig."""
+    from ministack.services import eks_anywhere as eksa
+
+    kubeconfig = """
+apiVersion: v1
+kind: Config
+clusters:
+  - name: mgmt
+    cluster:
+      server: https://127.0.0.1:34567
+      certificate-authority-data: Q0EtREFUQQ==
+users: []
+contexts: []
+"""
+    parsed = eksa.parse_kubeconfig(kubeconfig)
+    assert parsed["endpoint"] == "https://127.0.0.1:34567"
+    assert parsed["ca_data"] == "Q0EtREFUQQ=="
+
+
+def test_eksa_runner_script_verbs():
+    """Runner script fetches the binary once and runs the requested verb against
+    the cluster spec in /work."""
+    from ministack.services import eks_anywhere as eksa
+
+    create = eksa._runner_script("https://example.com/eka.tar.gz", "create", "mgmt")
+    assert "eksctl-anywhere create cluster" in create
+    assert '"mgmt.yaml"' in create
+    assert "https://example.com/eka.tar.gz" in create
+
+    delete = eksa._runner_script("", "delete", "mgmt")
+    assert "eksctl-anywhere delete cluster" in delete
+
+
+def test_eksa_provision_writes_spec_and_returns_kubeconfig_fields(monkeypatch, tmp_path):
+    """provision() authors the cluster spec host-side, runs the helper detached,
+    and returns docker_id/endpoint/ca_data parsed from the generated kubeconfig."""
+    from ministack.services import eks_anywhere as eksa
+
+    monkeypatch.setattr(eksa, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(eksa, "BINARY_URL", "https://example.com/eka.tar.gz")
+
+    class FakeContainer:
+        id = "helper123"
+        status = "running"
+
+        def reload(self):
+            pass
+
+    class FakeContainers:
+        def run(self, **kwargs):
+            # spec must exist before the helper boots
+            spec = tmp_path / "eks-anywhere" / "us-east-1" / "mgmt" / "mgmt.yaml"
+            assert spec.exists()
+            assert "kubernetesVersion" in spec.read_text()
+            # kubeconfig appears as soon as eksctl-anywhere finishes
+            kc_dir = tmp_path / "eks-anywhere" / "us-east-1" / "mgmt" / "mgmt"
+            kc_dir.mkdir(parents=True)
+            (kc_dir / "mgmt-eks-a-cluster.kubeconfig").write_text(
+                "clusters:\n"
+                "  - name: mgmt\n"
+                "    cluster:\n"
+                "      server: https://127.0.0.1:34567\n"
+                "      certificate-authority-data: Q0EtREFUQQ==\n"
+            )
+            return FakeContainer()
+
+    class FakeClient:
+        containers = FakeContainers()
+
+    result = eksa.provision(FakeClient(), name="mgmt", region="us-east-1", requested_version="1.33")
+    assert result["docker_id"] == "helper123"
+    assert result["endpoint"] == "https://127.0.0.1:34567"
+    assert result["ca_data"] == "Q0EtREFUQQ=="
+    assert result["kubernetes_version"] == "1.33"
+
+
+def test_eksa_delete_sweeps_children_by_name(monkeypatch, tmp_path):
+    """Without a spec on disk the polite delete flow is skipped; the sweep removes
+    the helper and any child container embedding the cluster name, leaving
+    unrelated containers alone."""
+    from ministack.services import eks_anywhere as eksa
+
+    monkeypatch.setattr(eksa, "STATE_DIR", str(tmp_path))  # no spec anywhere
+
+    removed = []
+
+    class FakeC:
+        def __init__(self, name):
+            self.name = name
+
+        def stop(self, timeout=None):
+            pass
+
+        def remove(self, v=False, force=False):
+            removed.append(self.name)
+
+    class FakeContainers:
+        def list(self, all=False, filters=None):
+            return [
+                FakeC("ministack-eks-anywhere-us-east-1-mgmt"),
+                FakeC("mgmt-cp-abc123"),
+                FakeC("mgmt-etcd-xyz"),
+                FakeC("unrelated-nginx"),
+            ]
+
+    class FakeClient:
+        containers = FakeContainers()
+
+    eksa.delete(FakeClient(), "mgmt")
+    assert sorted(removed) == ["mgmt-cp-abc123", "mgmt-etcd-xyz", "ministack-eks-anywhere-us-east-1-mgmt"]
