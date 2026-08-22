@@ -76,6 +76,9 @@ _K8S_EKSA_RELEASE_YM = {
     "1.36": (2026, 8),
 }
 STANDARD_SUPPORT_MONTHS = 14
+CREATE_TIMEOUT = int(os.environ.get("EKS_ANYWHERE_CREATE_TIMEOUT", "1800"))
+DELETE_TIMEOUT = int(os.environ.get("EKS_ANYWHERE_DELETE_TIMEOUT", "600"))
+UPGRADE_TIMEOUT = int(os.environ.get("EKS_ANYWHERE_UPGRADE_TIMEOUT", "900"))
 
 # Provisioning-time host memory floor (bytes); eks-a nodes + Cilium want real
 # RAM and an OOM kill mid-create is the worst failure mode to debug.
@@ -177,19 +180,50 @@ def available_mem_bytes(path: str = "/proc/meminfo") -> int | None:
     return None
 
 
-def cluster_config_yaml(name: str, kubernetes_version: str) -> str:
+def cluster_config_yaml(
+    name: str, kubernetes_version: str, identity_providers: list[dict] | None = None
+) -> str:
     """Minimal Docker-provider cluster spec per the EKS-A getting-started doc.
 
     Authored host-side rather than running ``generate clusterconfig`` in the
     runner: the generated shape is stable across recent releases and this saves
     one round-trip through the Docker daemon.
+
+    ``identity_providers`` carries MiniStack's IdP records ({"name", "issuerUrl",
+    "clientId", optional claims}); each becomes an OIDCConfig document wired via
+    ``identityProviderRefs``, so `eksctl anywhere upgrade cluster` configures the
+    apiserver's OIDC flags for real.
     """
+    idps = identity_providers or []
+    refs = ""
+    if idps:
+        refs = "  identityProviderRefs:\n" + "".join(
+            f"    - kind: OIDCConfig\n      name: {p['name']}\n" for p in idps
+        )
+    extra_docs = ""
+    if idps:
+        docs = []
+        for p in idps:
+            body = f"""---
+apiVersion: anywhere.eks.amazonaws.com/v1alpha1
+kind: OIDCConfig
+metadata:
+  name: {p["name"]}
+spec:
+  issuerUrl: {p["issuerUrl"]}
+  clientId: {p["clientId"]}
+"""
+            for field in ("usernameClaim", "groupsClaim", "usernamePrefix", "groupsPrefix"):
+                if p.get(field):
+                    body += f"  {field}: {p[field]}\n"
+            docs.append(body)
+        extra_docs = "".join(docs)
     return f"""apiVersion: anywhere.eks.amazonaws.com/v1alpha1
 kind: Cluster
 metadata:
   name: {name}
 spec:
-  clusterNetwork:
+{refs}  clusterNetwork:
     cniConfig:
       cilium: {{}}
     pods:
@@ -217,7 +251,7 @@ kind: DockerDatacenterConfig
 metadata:
   name: {name}
 spec: {{}}
-"""
+{extra_docs}"""
 
 
 def workdir(name: str, region: str) -> str:
@@ -386,6 +420,64 @@ def provision(client, *, name: str, region: str, requested_version: str) -> dict
         if failed_for_good:
             _sweep_containers(client, name)
 
+
+def apply_identity_providers(client, *, name: str, region: str, idp_records: list[dict]) -> None:
+    """Rewrite the cluster spec with the current IdP set and `upgrade` it in.
+
+    EKS-A configures apiserver OIDC via OIDCConfig documents + identityProviderRefs
+    in the cluster spec; changes apply through `eksctl anywhere upgrade cluster`.
+    Blocks until the upgrade finishes; raises RuntimeError on failure so the
+    caller can log and leave the IdP records as-is.
+    """
+    base_dir = workdir(name, region)
+    spec_path = os.path.join(base_dir, f"{name}.yaml")
+    with open(spec_path) as f:
+        current = list(yaml.safe_load_all(f))
+    k8s_version = (current[0].get("spec") or {}).get("kubernetesVersion") or map_kubernetes_version("")
+    with open(spec_path, "w") as f:
+        f.write(cluster_config_yaml(name, k8s_version, identity_providers=idp_records))
+
+    binary = resolve_binary()
+    container = client.containers.run(
+        image=RUNNER_IMAGE,
+        command=["sh", "-c", _runner_script(binary, "upgrade", name)],
+        detach=True,
+        name=f"ministack-eks-anywhere-up-{region}-{name}",
+        working_dir=base_dir,
+        environment={
+            "EKA_BIN_URL": binary["url"],
+            "EKA_BIN_SHA256": binary["sha256"],
+            "EKA_EKSCTL_URL": EKSCTL_BINARY_URL,
+            "DOCKER_HOST": "unix:///var/run/docker.sock",
+        },
+        volumes={
+            "/var/run/docker.sock": {"bind": "/var/run/docker.sock"},
+            base_dir: {"bind": base_dir},
+        },
+        labels=container_reaper.own_labels(
+            "eks", cluster_name=name, region=region, backend="eks-anywhere"
+        ),
+    )
+    deadline = time.time() + UPGRADE_TIMEOUT
+    try:
+        while time.time() < deadline:
+            container.reload()
+            if container.status in ("exited", "dead"):
+                exit_code = (container.attrs.get("State") or {}).get("ExitCode", 1)
+                tail = _log_tail(container)
+                if exit_code == 0:
+                    logger.info("EKS Anywhere: OIDC config applied to %s", name)
+                    return
+                raise RuntimeError(f"eksctl-anywhere upgrade failed (exit {exit_code}): {tail}")
+            time.sleep(5)
+        raise RuntimeError(f"eksctl-anywhere upgrade timed out after {UPGRADE_TIMEOUT}s: {_log_tail(container)}")
+    finally:
+        # the exited helper keeps the fixed name alive — leaving it makes the
+        # next apply fail with a 409 name conflict (observed live)
+        try:
+            container.remove(v=True, force=True)
+        except Exception:
+            pass
 
 def _extract_control_plane_ca(client, cluster_name: str) -> str:
     """PEM of the cluster CA, read from a kubeadm control-plane child container.

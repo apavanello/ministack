@@ -371,6 +371,28 @@ def _collect_oidc_state(cluster_name: str):
     return args, cfg_refs
 
 
+def _collect_oidc_eksa_specs(cluster_name: str):
+    """IdP records shaped for EKS-A OIDCConfig documents (name + issuer/client).
+
+    Like _collect_oidc_state, MUST run in a request context; the returned plain
+    dicts are safe to close over from background threads.
+    """
+    specs = []
+    for key, cfg in list(_idp_configs.items()):
+        cn, _, idp_name = key.partition("\x00")
+        if cn != cluster_name:
+            continue
+        oidc = cfg.get("oidc", {})
+        if not oidc:
+            continue
+        spec = {"name": idp_name, "issuerUrl": oidc.get("issuerUrl"), "clientId": oidc.get("clientId")}
+        for field in ("usernameClaim", "groupsClaim", "usernamePrefix", "groupsPrefix"):
+            if oidc.get(field):
+                spec[field] = oidc[field]
+        specs.append(spec)
+    return specs
+
+
 def _collect_node_labels(cluster: dict) -> list[str]:
     """Return the AWS-default topology `--node-label` k3s args for a cluster.
 
@@ -1146,15 +1168,27 @@ def _restart_k3s(cluster_name, oidc_args=None, idp_cfg_refs=None):
             cfg["status"] = "ACTIVE"
 
     if _EKS_ANYWHERE_BACKEND:
-        # eksctl-anywhere has no cheap restart path (a k3s-only mechanism for
-        # injecting runtime OIDC flags). IdP state is metadata here: mark the
-        # configs ACTIVE without touching any containers.
-        logger.info(
-            "EKS: EKS Anywhere backend — marking %s IdP configs ACTIVE without cluster restart",
-            cluster_name,
-        )
-        for cfg in idp_cfg_refs:
-            cfg["status"] = "ACTIVE"
+        # EKS-A configures apiserver OIDC via OIDCConfig docs in the cluster
+        # spec, applied with `eksctl anywhere upgrade cluster` — no restart,
+        # data plane keeps running (matches real AWS semantics).
+        idp_specs = _collect_oidc_eksa_specs(cluster_name)
+
+        def _bg_apply_idp():
+            applied = False
+            try:
+                eks_anywhere.apply_identity_providers(
+                    client, name=cluster_name, region=region, idp_records=idp_specs
+                )
+                applied = True
+            except Exception as e:
+                # configs stay CREATING — reporting ACTIVE on a failed apply
+                # would lie about the apiserver's actual trust config (observed
+                # live: eks-a rejects http issuerUrls at CRD validation)
+                logger.warning("EKS: failed applying OIDC config to %s: %s", cluster_name, e)
+            if applied:
+                _mark_idp_active()
+
+        threading.Thread(target=_bg_apply_idp, daemon=True, name=f"eks-idp-{cluster_name}").start()
         return
 
     def _bg_restart():

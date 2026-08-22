@@ -1646,3 +1646,87 @@ def test_eksa_available_mem_bytes_parses_proc(tmp_path):
     assert eksa.available_mem_bytes(str(proc)) == 27000000 * 1024
     missing = tmp_path / "nope"
     assert eksa.available_mem_bytes(str(missing)) is None
+
+
+def test_eksa_cluster_config_with_oidc_documents():
+    """IdP records become OIDCConfig documents wired via identityProviderRefs;
+    without them the spec stays the minimal two-document form."""
+    import yaml
+
+    from ministack.services import eks_anywhere as eksa
+
+    idps = [
+        {"name": "corp", "issuerUrl": "https://localhost:4566/oidc", "clientId": "web-identity",
+         "usernameClaim": "email"},
+        {"name": "other", "issuerUrl": "https://other.example.com", "clientId": "c2"},
+    ]
+    docs = list(yaml.safe_load_all(eksa.cluster_config_yaml("mgmt", "1.36", identity_providers=idps)))
+    assert len(docs) == 4  # Cluster + DockerDatacenterConfig + 2x OIDCConfig
+    assert docs[0]["spec"]["identityProviderRefs"] == [
+        {"kind": "OIDCConfig", "name": "corp"},
+        {"kind": "OIDCConfig", "name": "other"},
+    ]
+    corp = docs[2]
+    assert corp["kind"] == "OIDCConfig"
+    assert corp["metadata"]["name"] == "corp"
+    assert corp["spec"]["issuerUrl"] == "https://localhost:4566/oidc"
+    assert corp["spec"]["clientId"] == "web-identity"
+    assert corp["spec"]["usernameClaim"] == "email"
+    assert docs[3]["spec"].get("usernameClaim") is None
+
+    plain = list(yaml.safe_load_all(eksa.cluster_config_yaml("mgmt", "1.36")))
+    assert len(plain) == 2 and "identityProviderRefs" not in plain[0]["spec"]
+
+
+def test_eksa_apply_identity_providers_rewrites_spec_and_upgrades(monkeypatch, tmp_path):
+    """apply_identity_providers() regenerates the on-disk spec with OIDCConfig
+    docs (preserving the cluster's version) and runs `eksctl anywhere upgrade`."""
+    from ministack.services import eks_anywhere as eksa
+
+    monkeypatch.setattr(eksa, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(eksa, "BINARY_URL", "https://example.com/eka.tar.gz")
+
+    base = tmp_path / "eks-anywhere" / "us-east-1" / "mgmt"
+    base.mkdir(parents=True)
+    (base / "mgmt.yaml").write_text(eksa.cluster_config_yaml("mgmt", "1.34"))
+
+    removed = []
+    captured = {}
+
+    class FakeContainer:
+        id = "up123"
+        status = "exited"
+        attrs = {"State": {"ExitCode": 0}}
+
+        def reload(self):
+            pass
+
+        def logs(self, tail=0):
+            return b"ok"
+
+        def remove(self, v=False, force=False):
+            removed.append("helper")
+
+    class FakeContainers:
+        def run(self, **kwargs):
+            captured.update(kwargs)
+            return FakeContainer()
+
+        def list(self, all=False, filters=None):
+            return []
+
+    class FakeClient:
+        containers = FakeContainers()
+
+    eksa.apply_identity_providers(
+        FakeClient(), name="mgmt", region="us-east-1",
+        idp_records=[{"name": "corp", "issuerUrl": "https://issuer", "clientId": "cid"}],
+    )
+
+    assert removed == ["helper"]  # exited helper must not linger (409 on next apply)
+    spec = (base / "mgmt.yaml").read_text()
+    assert 'kubernetesVersion: "1.34"' in spec  # preserved from existing spec
+    assert "kind: OIDCConfig" in spec
+    assert "issuerUrl: https://issuer" in spec
+    assert "eksctl anywhere upgrade cluster" in captured["command"][2]
+
