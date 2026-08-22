@@ -1386,9 +1386,10 @@ def test_eksa_map_kubernetes_version_nearest_supported():
     from ministack.services import eks_anywhere as eksa
 
     assert eksa.map_kubernetes_version("1.33") == "1.33"
-    assert eksa.map_kubernetes_version("1.30") == eksa.SUPPORTED_K8S_VERSIONS[0]  # below floor
-    assert eksa.map_kubernetes_version("1.36") == eksa.SUPPORTED_K8S_VERSIONS[-1]  # above ceiling
-    assert eksa.map_kubernetes_version("1.34") == "1.34"
+    assert eksa.map_kubernetes_version("1.30") == "1.30"  # v0.26.x floor
+    assert eksa.map_kubernetes_version("1.36") == "1.36"  # v0.26.x ceiling
+    assert eksa.map_kubernetes_version("1.29") == eksa.SUPPORTED_K8S_VERSIONS[0]  # below floor
+    assert eksa.map_kubernetes_version("1.37") == eksa.SUPPORTED_K8S_VERSIONS[-1]  # above ceiling
 
 
 def test_eksa_cluster_config_yaml_shape():
@@ -1408,9 +1409,9 @@ def test_eksa_cluster_config_yaml_shape():
     assert cfg["spec"]["managementCluster"] == {"name": "mgmt"}
     assert cfg["spec"]["controlPlaneConfiguration"] == {"count": 1}
 
-
-def test_eksa_resolve_binary_url_from_manifest():
-    """The release manifest's latestVersion selects the linux amd64 tarball."""
+def test_eksa_resolve_binary_from_manifest():
+    """The release manifest's latestVersion selects the linux tarball + its
+    published sha256 (verified by the runner before extraction)."""
     from ministack.services import eks_anywhere as eksa
 
     manifest = """
@@ -1421,15 +1422,16 @@ spec:
       eksABinary:
         linux:
           uri: https://example.com/eksctl-anywhere-v0.20.1-linux-amd64.tar.gz
+          sha256: aaa111
     - version: v0.21.0
       eksABinary:
         linux:
           uri: https://example.com/eksctl-anywhere-v0.21.0-linux-amd64.tar.gz
+          sha256: bbb222
 """
-    assert (
-        eksa.resolve_binary_url(manifest)
-        == "https://example.com/eksctl-anywhere-v0.21.0-linux-amd64.tar.gz"
-    )
+    resolved = eksa.resolve_binary(manifest)
+    assert resolved["url"] == "https://example.com/eksctl-anywhere-v0.21.0-linux-amd64.tar.gz"
+    assert resolved["sha256"] == "bbb222"
 
 
 def test_eksa_parse_kubeconfig():
@@ -1453,17 +1455,22 @@ contexts: []
 
 
 def test_eksa_runner_script_verbs():
-    """Runner script fetches the binary once and runs the requested verb against
-    the cluster spec in /work."""
+    """Runner script fetches the tarball, verifies its published sha256,
+    extracts the binary, then runs the requested verb against the cluster spec
+    in /work."""
     from ministack.services import eks_anywhere as eksa
 
-    create = eksa._runner_script("https://example.com/eka.tar.gz", "create", "mgmt")
-    assert "eksctl-anywhere create cluster" in create
+    binary = {"url": "https://example.com/eka.tar.gz", "sha256": "abc123"}
+    create = eksa._runner_script(binary, "create", "mgmt")
+    assert 'wget -qO /tmp/eksctl.tar.gz "$EKA_EKSCTL_URL"' in create
+    assert 'wget -qO /tmp/eka.tar.gz "$EKA_BIN_URL"' in create
+    assert '"$EKA_BIN_SHA256  /tmp/eka.tar.gz" | sha256sum -c -' in create
+    assert "tar xzf /tmp/eka.tar.gz -C /usr/local/bin" in create
+    assert "eksctl anywhere create cluster" in create  # plugin needs the parent CLI
     assert '"mgmt.yaml"' in create
-    assert "https://example.com/eka.tar.gz" in create
 
-    delete = eksa._runner_script("", "delete", "mgmt")
-    assert "eksctl-anywhere delete cluster" in delete
+    delete = eksa._runner_script(binary, "delete", "mgmt")
+    assert "eksctl anywhere delete cluster" in delete
 
 
 def test_eksa_provision_writes_spec_and_returns_kubeconfig_fields(monkeypatch, tmp_path):
@@ -1543,3 +1550,54 @@ def test_eksa_delete_sweeps_children_by_name(monkeypatch, tmp_path):
 
     eksa.delete(FakeClient(), "mgmt")
     assert sorted(removed) == ["mgmt-cp-abc123", "mgmt-etcd-xyz", "ministack-eks-anywhere-us-east-1-mgmt"]
+
+
+def test_eksa_provision_failure_sweeps_orphans(monkeypatch, tmp_path):
+    """When eksctl exits without a valid kubeconfig, provision() raises AND
+    force-removes the helper plus any partial children — a failed create must
+    not leak containers (the ~10-container pileup of 2026-08-22)."""
+    import pytest
+
+    from ministack.services import eks_anywhere as eksa
+
+    monkeypatch.setattr(eksa, "STATE_DIR", str(tmp_path))
+    monkeypatch.setattr(eksa, "BINARY_URL", "https://example.com/eka.tar.gz")
+
+    removed = []
+
+    class FakeC:
+        def __init__(self, name, status="running"):
+            self.name = name
+            self.status = status
+            self.id = "id-" + name
+
+        def reload(self):
+            pass
+
+        def logs(self, tail=0):
+            return b"Error: validations failed"
+
+        def stop(self, timeout=None):
+            pass
+
+        def remove(self, v=False, force=False):
+            removed.append(self.name)
+
+    helper = FakeC("ministack-eks-anywhere-us-east-1-mgmt", status="exited")
+
+    class FakeContainers:
+        def run(self, **kwargs):
+            return helper  # eksctl failed before writing any kubeconfig
+
+        def list(self, all=False, filters=None):
+            return [helper, FakeC("mgmt-cp-partial"), FakeC("unrelated-nginx")]
+
+    class FakeClient:
+        containers = FakeContainers()
+
+    with pytest.raises(RuntimeError, match="exited early"):
+        eksa.provision(FakeClient(), name="mgmt", region="us-east-1", requested_version="1.36")
+
+    assert "ministack-eks-anywhere-us-east-1-mgmt" in removed
+    assert "mgmt-cp-partial" in removed
+    assert "unrelated-nginx" not in removed

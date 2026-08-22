@@ -1032,14 +1032,16 @@ export KUBECONFIG=$STATE_DIR/eks-anywhere/us-east-1/my-eksa/my-eksa/my-eksa-eks-
 kubectl get ns   # capi-system, cilium, eksa-system — real EKS Anywhere namespaces
 ```
 
-How it works: MiniStack authors the Docker-provider cluster spec host-side, then runs an `eksctl-anywhere` helper container (default `alpine:3.20`, tunable via `EKS_ANYWHERE_RUNNER_IMAGE`) with your Docker socket mounted. The binary is fetched from the official release manifest on first use; `EKS_ANYWHERE_BINARY_URL` pins/overrides it for air-gapped runs.
+How it works: MiniStack authors the Docker-provider cluster spec host-side, then runs a helper container (default `docker:29.7-cli`, tunable via `EKS_ANYWHERE_RUNNER_IMAGE`) with your Docker socket mounted. On first use it fetches the official `eksctl` CLI plus the `eksctl-anywhere` plugin (the plugin refuses to run standalone — it must be invoked as `eksctl anywhere ...`); the plugin tarball is sha256-verified against the release manifest, and `EKS_ANYWHERE_BINARY_URL`/`EKA_EKSCTL_URL`-style env vars pin them for air-gapped runs. Because `eksctl-anywhere` spawns its own tool containers mounting the workdir by absolute path, MiniStack mirrors the host directory into the helper at the same path.
+
+The Docker-provider kubeconfig uses `insecure-skip-tls-verify` (no CA payload), so MiniStack extracts the cluster CA from `/etc/kubernetes/pki/ca.crt` inside the kubeadm control-plane container to populate `DescribeCluster.certificateAuthority.data` — `aws eks update-kubeconfig` + kubectl work against it.
 
 Know before you flip the flag:
 
 - **Weight** — official admin-machine requirement is 4 CPU / 16 GB RAM / 30 GB disk; each cluster takes minutes (vs seconds on k3s) and spans several containers.
-- **Versions** — only Kubernetes versions EKS-A ships are creatable (`EKS_ANYWHERE_KUBERNETES_VERSIONS`, default `1.31–1.35`). A requested version below/above the set degrades to the nearest supported one and `DescribeCluster.version` reflects that.
+- **Versions & licensing** — creatable Kubernetes versions follow the EKS-A release bundles (`EKS_ANYWHERE_KUBERNETES_VERSIONS`, default `1.30–1.36` for v0.26.x). A requested version below/above the set degrades to the nearest supported one and `DescribeCluster.version` reflects that. Versions in *extended support* (older end of the set) fail validation without an EKS-A enterprise subscription license token; community-supported versions create without one.
 - **No ECR registry mirror** (#1054) and **no IdP restart** — `AssociateIdentityProviderConfig` records state but doesn't inject runtime OIDC flags (that mechanism is k3s-specific).
-- **Delete & reset** — `DeleteCluster` runs the EKS-A delete flow then sweeps leftover child containers by cluster-name substring; containers from a crashed create may need a manual `docker rm`.
+- **Delete & reset** — `DeleteCluster` runs the EKS-A delete flow, sweeps leftover child containers by cluster-name substring, and removes the cluster workdir (eks-a refuses a same-name re-create while an old spec exists).
 - **Fallback intact** — no Docker socket or a failed provision still yields an ACTIVE cluster with mock CA + endpoint, exactly like the k3s path.
 
 ### Lambda Warm Starts

@@ -14,11 +14,12 @@ Trade-offs vs the default k3s backend (see README):
   - No ECR registry mirror (#1054) and no cheap IdP restarts — runtime OIDC
     flags are a k3s-only feature.
 
-The eksctl-anywhere binary is fetched inside the helper from the official
-release manifest on first provision (same pull-on-first-use model as the k3s
-image); resolve it once host-side and pass the URL in so the runner stays dumb.
+The eksctl/eksctl-anywhere binaries are fetched inside the runner from their
+official releases (the plugin's tarball sha256 is verified against the release
+manifest) — same pull-on-first-use model as the k3s image.
 """
 
+import base64
 import logging
 import os
 import time
@@ -31,32 +32,46 @@ from ministack.core.responses import apply_image_prefix
 
 logger = logging.getLogger("eks")
 
-# The runner only needs curl+tar to fetch the eksctl-anywhere release tarball
-# (a static Go build) and exec it against the mounted Docker socket.
-RUNNER_IMAGE = apply_image_prefix(os.environ.get("EKS_ANYWHERE_RUNNER_IMAGE", "alpine:3.20"))
+# The runner needs: the docker CLI (eksctl-anywhere shells out to it for
+# validations), plus busybox wget/tar/sha256sum to fetch and verify the
+# eksctl/eksctl-anywhere release tarballs. docker's official CLI image is
+# alpine-based and ships all four.
+RUNNER_IMAGE = apply_image_prefix(os.environ.get("EKS_ANYWHERE_RUNNER_IMAGE", "docker:29.7-cli"))
 RELEASE_MANIFEST_URL = os.environ.get(
     "EKS_ANYWHERE_RELEASE_MANIFEST",
     "https://anywhere-assets.eks.amazonaws.com/releases/eks-a/manifest.yaml",
 )
 BINARY_URL = os.environ.get("EKS_ANYWHERE_BINARY_URL", "")  # skips manifest resolution
+BINARY_SHA256 = os.environ.get("EKS_ANYWHERE_BINARY_SHA256", "")  # with BINARY_URL override
+EKSCTL_BINARY_URL = os.environ.get(
+    "EKS_ANYWHERE_EKSCTL_URL",
+    "https://github.com/eksctl-io/eksctl/releases/latest/download/eksctl_Linux_amd64.tar.gz",
+)
 CREATE_TIMEOUT = int(os.environ.get("EKS_ANYWHERE_CREATE_TIMEOUT", "1800"))
 DELETE_TIMEOUT = int(os.environ.get("EKS_ANYWHERE_DELETE_TIMEOUT", "600"))
+# Evidence: v0.26.1 bundles manifest (anywhere-assets.eks.amazonaws.com/releases/bundles/124)
 SUPPORTED_K8S_VERSIONS = [
     v.strip()
-    for v in os.environ.get("EKS_ANYWHERE_KUBERNETES_VERSIONS", "1.31,1.32,1.33,1.34,1.35").split(",")
+    for v in os.environ.get(
+        "EKS_ANYWHERE_KUBERNETES_VERSIONS", "1.30,1.31,1.32,1.33,1.34,1.35,1.36"
+    ).split(",")
     if v.strip()
 ]
 
-_binary_url_cache = None
+_binary_cache = None
 
 
-def resolve_binary_url(manifest_text: str | None = None) -> str:
-    """Return the linux amd64 eksctl-anywhere tarball URL from the release manifest."""
-    global _binary_url_cache
+def resolve_binary(manifest_text: str | None = None) -> dict:
+    """Return ``{"url", "sha256"}`` for the linux amd64 eksctl-anywhere tarball.
+
+    The release manifest publishes a sha256 per binary; the runner verifies the
+    download against it before extracting.
+    """
+    global _binary_cache
     if BINARY_URL:
-        return BINARY_URL
-    if _binary_url_cache:
-        return _binary_url_cache
+        return {"url": BINARY_URL, "sha256": BINARY_SHA256}
+    if _binary_cache:
+        return _binary_cache
     if manifest_text is None:
         import urllib.request
 
@@ -66,9 +81,9 @@ def resolve_binary_url(manifest_text: str | None = None) -> str:
     latest = manifest["spec"]["latestVersion"]
     for rel in manifest["spec"]["releases"]:
         if rel.get("version") == latest:
-            url = rel["eksABinary"]["linux"]["uri"]
-            _binary_url_cache = url
-            return url
+            entry = rel["eksABinary"]["linux"]
+            _binary_cache = {"url": entry["uri"], "sha256": entry.get("sha256", "")}
+            return _binary_cache
     raise RuntimeError(f"release {latest} not found in {RELEASE_MANIFEST_URL}")
 
 
@@ -85,8 +100,8 @@ def _version_key(version: str):
 def map_kubernetes_version(requested: str) -> str:
     """Nearest supported EKS-A version: highest <= requested, else the lowest.
 
-    EKS-A only ships specific Kubernetes versions; real EKS would accept e.g.
-    1.30 but EKS-A's floor is higher, so an unsupported request degrades to the
+    EKS-A only ships specific Kubernetes versions; a request below the floor
+    (e.g. 1.29 against the v0.26.x set starting at 1.30) degrades to the
     closest creatable version instead of failing CreateCluster.
     """
     if not SUPPORTED_K8S_VERSIONS:
@@ -161,19 +176,27 @@ def parse_kubeconfig(text: str) -> dict:
         "ca_data": cluster.get("certificate-authority-data", ""),
     }
 
-
-def _runner_script(binary_url: str, verb: str, name: str) -> str:
+def _runner_script(binary: dict, verb: str, name: str) -> str:
+    """busybox-compatible fetch+verify+extract+run (alpine has no curl)."""
     fetch = (
-        f'curl -fsSL "{binary_url}" | tar xz -C /usr/local/bin eksctl-anywhere\n'
-        if binary_url
-        else ""
+        'wget -qO /tmp/eksctl.tar.gz "$EKA_EKSCTL_URL"\n'
+        "tar xzf /tmp/eksctl.tar.gz -C /usr/local/bin\n"
+        'wget -qO /tmp/eka.tar.gz "$EKA_BIN_URL"\n'
+        '[ -z "$EKA_BIN_SHA256" ] || echo "$EKA_BIN_SHA256  /tmp/eka.tar.gz" | sha256sum -c -\n'
+        # tarball members carry a "./" prefix — extracting by name fails to match
+        "tar xzf /tmp/eka.tar.gz -C /usr/local/bin\n"
     )
-    ensure = f'[ -x /usr/local/bin/eksctl-anywhere ] || {{\n  {fetch}  true\n}}\n' if fetch else ""
     return (
         "set -e\n"
-        f"{ensure}"
-        "cd /work\n"
-        f'exec eksctl-anywhere {verb} cluster -f "{name}.yaml" -v 4\n'
+        f"{fetch}"
+        # CWD is the host-path-mirrored workdir (set via working_dir=), so
+        # eksctl-anywhere's own tool containers can bind-mount it by absolute
+        # path. The plugin refuses to run standalone ("unable to retrieve
+        # version"): it must be invoked through the parent eksctl CLI.
+        f'eksctl anywhere {verb} cluster -f "{name}.yaml" -v 4\n'
+        # eks-a artifacts land root:root 600 in the bind mount; open them so
+        # the MiniStack process (and kubectl users) can read the kubeconfig
+        "chmod -R a+rwX .\n"
     )
 
 
@@ -189,18 +212,28 @@ def provision(client, *, name: str, region: str, requested_version: str) -> dict
     with open(os.path.join(base_dir, f"{name}.yaml"), "w") as f:
         f.write(cluster_config_yaml(name, k8s_version))
 
-    binary_url = resolve_binary_url()
+    binary = resolve_binary()
     helper_name = f"ministack-eks-anywhere-{region}-{name}"
     container = client.containers.run(
         image=RUNNER_IMAGE,
-        command=["sh", "-c", _runner_script(binary_url, "create", name)],
+        command=["sh", "-c", _runner_script(binary, "create", name)],
         detach=True,
         name=helper_name,
-        working_dir="/work",
-        environment={"EKA_BIN_URL": binary_url},
+        # eksctl-anywhere spawns its own tool containers (the cli-tools image)
+        # bind-mounting the working directory by ABSOLUTE path. The mount point
+        # must equal the host path, or the daemon resolves it against a
+        # nonexistent host dir and generated files vanish.
+        working_dir=base_dir,
+        environment={
+            "EKA_BIN_URL": binary["url"],
+            "EKA_BIN_SHA256": binary["sha256"],
+            "EKA_EKSCTL_URL": EKSCTL_BINARY_URL,
+            # docker:cli images default DOCKER_HOST to tcp://docker:2375
+            "DOCKER_HOST": "unix:///var/run/docker.sock",
+        },
         volumes={
             "/var/run/docker.sock": {"bind": "/var/run/docker.sock"},
-            base_dir: {"bind": "/work"},
+            base_dir: {"bind": base_dir},
         },
         labels=container_reaper.own_labels(
             "eks", cluster_name=name, region=region, backend="eks-anywhere"
@@ -208,29 +241,93 @@ def provision(client, *, name: str, region: str, requested_version: str) -> dict
     )
 
     kubeconfig = _kubeconfig_path(name, base_dir)
-    deadline = time.time() + CREATE_TIMEOUT
-    while time.time() < deadline:
-        if os.path.exists(kubeconfig):
-            try:
-                with open(kubeconfig) as f:
-                    parsed = parse_kubeconfig(f.read())
-                if parsed["endpoint"] and parsed["ca_data"]:
-                    container.reload()
-                    return {
-                        "docker_id": container.id,
-                        "endpoint": parsed["endpoint"],
-                        "ca_data": parsed["ca_data"],
-                        "kubernetes_version": k8s_version,
-                    }
-            except Exception:
-                pass
+
+    def _read_kubeconfig() -> dict | None:
+        """Parsed fields once the file exists and is complete, else None.
+
+        The Docker-provider kubeconfig carries no certificate-authority-data
+        (it sets insecure-skip-tls-verify) — only the endpoint is required
+        here; the CA is pulled from the control plane below.
+        """
+        try:
+            with open(kubeconfig) as f:
+                parsed = parse_kubeconfig(f.read())
+            return parsed if parsed["endpoint"] else None
+        except Exception:
+            # mid-write reads land here; the next poll retries
+            return None
+    def _result(parsed: dict) -> dict:
+        # kubeconfig carries b64(PEM); the control-plane extractor returns raw
+        # PEM — normalize to raw PEM here so DescribeCluster gets b64(PEM) once
+        if parsed["ca_data"]:
+            ca_pem = base64.b64decode(parsed["ca_data"]).decode()
+        else:
+            ca_pem = _extract_control_plane_ca(client, name)
         container.reload()
-        if container.status in ("exited", "dead"):
-            tail = _log_tail(container)
-            raise RuntimeError(f"eksctl-anywhere exited early: {tail}")
-        time.sleep(5)
-    tail = _log_tail(container)
-    raise RuntimeError(f"eksctl-anywhere timed out after {CREATE_TIMEOUT}s: {tail}")
+        return {
+            "docker_id": container.id,
+            "endpoint": parsed["endpoint"],
+            "ca_data": base64.b64encode(ca_pem.encode()).decode(),
+            "kubernetes_version": k8s_version,
+        }
+
+    deadline = time.time() + CREATE_TIMEOUT
+    failed_for_good = False
+    try:
+        while time.time() < deadline:
+            parsed = _read_kubeconfig()
+            if parsed:
+                return _result(parsed)
+            container.reload()
+            if container.status in ("exited", "dead"):
+                # the kubeconfig may have landed in the same window as the exit —
+                # eks-a writes it right before finishing — so re-read once more
+                parsed = _read_kubeconfig()
+                if parsed:
+                    return _result(parsed)
+                tail = _log_tail(container)
+                # eksctl failed definitively: don't leak the helper and any
+                # partially created children (a timeout, in contrast, is
+                # ambiguous — the cluster may be healthy on a slow machine)
+                failed_for_good = True
+                raise RuntimeError(f"eksctl-anywhere exited early: {tail}")
+            time.sleep(5)
+        tail = _log_tail(container)
+        raise RuntimeError(f"eksctl-anywhere timed out after {CREATE_TIMEOUT}s: {tail}")
+    finally:
+        if failed_for_good:
+            _sweep_containers(client, name)
+
+
+def _extract_control_plane_ca(client, cluster_name: str) -> str:
+    """PEM of the cluster CA, read from a kubeadm control-plane child container.
+
+    CAPD control planes are kubeadm nodes carrying /etc/kubernetes/pki/ca.crt;
+    DescribeCluster needs that cert even though the generated kubeconfig skips
+    it in favor of insecure-skip-tls-verify. Returns "" when nothing matches.
+    """
+    import base64
+
+    try:
+        for c in client.containers.list():
+            if not c.name.startswith(f"{cluster_name}-"):
+                continue
+            try:
+                out = c.exec_run(["cat", "/etc/kubernetes/pki/ca.crt"])
+                pem = (
+                    out.output.decode("utf-8", errors="replace").strip()
+                    if out.output else ""
+                )
+                if pem.startswith("-----BEGIN CERTIFICATE-----"):
+                    logger.info("EKS Anywhere: extracted cluster CA from %s", c.name)
+                    # keep canonical PEM line breaks — clients decode b64 and
+                    # expect the standard BEGIN/END block layout
+                    return pem
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return ""
 
 
 def _log_tail(container, lines: int = 40) -> str:
@@ -266,17 +363,21 @@ def delete(client, name: str) -> None:
     # 1) polite path: let eksctl-anywhere tear down CAPI-managed containers
     if spec_dir:
         try:
-            binary_url = resolve_binary_url()
+            binary = resolve_binary()
             runner = client.containers.run(
                 image=RUNNER_IMAGE,
-                command=["sh", "-c", _runner_script(binary_url, "delete", name)],
                 detach=True,
                 name=f"ministack-eks-anywhere-del-{name}",
-                working_dir="/work",
-                environment={"EKA_BIN_URL": binary_url},
+                working_dir=spec_dir,
+                environment={
+                    "EKA_BIN_URL": binary["url"],
+                    "EKA_BIN_SHA256": binary["sha256"],
+                    "EKA_EKSCTL_URL": EKSCTL_BINARY_URL,
+                    "DOCKER_HOST": "unix:///var/run/docker.sock",
+                },
                 volumes={
                     "/var/run/docker.sock": {"bind": "/var/run/docker.sock"},
-                    spec_dir: {"bind": "/work"},
+                    spec_dir: {"bind": spec_dir},
                 },
                 labels=container_reaper.own_labels("eks", cluster_name=name, backend="eks-anywhere"),
             )
@@ -294,6 +395,22 @@ def delete(client, name: str) -> None:
             logger.warning("EKS Anywhere: delete flow failed for %s: %s", name, e)
 
     # 2) sweep: helper containers + any child container embedding the cluster name
+    _sweep_containers(client, name)
+    # 3) drop the workdir: eks-a refuses CreateCluster with a same-name spec
+    # on disk ("old cluster config file exists"), and MiniStack owns this state
+    if spec_dir:
+        import shutil
+
+        shutil.rmtree(spec_dir, ignore_errors=True)
+
+
+def _sweep_containers(client, name: str) -> None:
+    """Force-remove the helper and any child container embedding the cluster name.
+
+    Used by DeleteCluster and by provision() when eksctl fails definitively —
+    without it each failed create leaks its runner and partial children (the
+    ~10-container pileup reported on 2026-08-22).
+    """
     for c in client.containers.list(all=True):
         try:
             cname = c.name
