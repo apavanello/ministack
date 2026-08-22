@@ -582,6 +582,12 @@ def delete(client, name: str) -> None:
         import shutil
 
         shutil.rmtree(spec_dir, ignore_errors=True)
+        # drop now-empty {region}/ and eks-anywhere/ parents left behind
+        parent = os.path.dirname(spec_dir)
+        root = os.path.join(STATE_DIR, "eks-anywhere")
+        while os.path.isdir(parent) and not os.listdir(parent) and parent.startswith(root):
+            os.rmdir(parent)
+            parent = os.path.dirname(parent)
 
 
 def _sweep_containers(client, name: str) -> None:
@@ -594,7 +600,14 @@ def _sweep_containers(client, name: str) -> None:
     for c in client.containers.list(all=True):
         try:
             cname = c.name
-            owned = cname.startswith("ministack-eks-anywhere") or f"{name}-" in cname or cname == name
+            owned = (
+                cname.startswith("ministack-eks-anywhere")
+                # eks-a's own long-running tool containers (eksa_<ts>) are only
+                # ever created by our runner; they outlive deletes otherwise
+                or cname.startswith("eksa_")
+                or f"{name}-" in cname
+                or cname == name
+            )
             if not owned:
                 continue
             c.stop(timeout=5)
