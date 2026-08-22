@@ -1018,6 +1018,8 @@ aws --endpoint-url=http://localhost:4566 eks delete-cluster --name my-cluster
 
 Set `EKS_BACKEND=eksanywhere` and `CreateCluster` provisions a real [EKS Anywhere](https://anywhere.eks.amazonaws.com) cluster instead of k3s — the genuine AWS distribution: Cilium CNI, Cluster API, the same EKS-A CRDs that run on vSphere/bare metal.
 
+> Implementation details, live-verified constraints and troubleshooting: [docs/eks-anywhere.md](docs/eks-anywhere.md)
+
 ```bash
 EKS_BACKEND=eksanywhere ministack
 
