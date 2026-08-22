@@ -20,6 +20,8 @@ manifest) — same pull-on-first-use model as the k3s image.
 """
 
 import base64
+import calendar
+import datetime
 import logging
 import os
 import time
@@ -57,6 +59,27 @@ SUPPORTED_K8S_VERSIONS = [
     ).split(",")
     if v.strip()
 ]
+
+# EKS-A Kubernetes release calendar (anywhere.eks.amazonaws.com/docs/concepts/
+# support-versions/): standard ("community") support runs 14 months from the
+# EKS-A release date; past that a version is extended-support and creation
+# requires an enterprise license token. Release dates are immutable facts, so
+# the tier is computed at call time instead of hardcoding lists that rot.
+_K8S_EKSA_RELEASE_YM = {
+    "1.29": (2024, 2),
+    "1.30": (2024, 6),
+    "1.31": (2024, 10),
+    "1.32": (2025, 2),
+    "1.33": (2025, 6),
+    "1.34": (2025, 11),
+    "1.35": (2026, 3),
+    "1.36": (2026, 8),
+}
+STANDARD_SUPPORT_MONTHS = 14
+
+# Provisioning-time host memory floor (bytes); eks-a nodes + Cilium want real
+# RAM and an OOM kill mid-create is the worst failure mode to debug.
+MIN_FREE_MEM_BYTES = int(os.environ.get("EKS_ANYWHERE_MIN_FREE_MEM_GB", "2")) * (1024**3)
 
 _binary_cache = None
 
@@ -111,6 +134,47 @@ def map_kubernetes_version(requested: str) -> str:
     if lower:
         return max(lower, key=_version_key)
     return min(SUPPORTED_K8S_VERSIONS, key=_version_key)
+
+
+def _standard_support_cutoff(version: str):
+    """Last day (date) of standard support for a Kubernetes version, or None
+    when the version is not on the EKS-A release calendar."""
+    ym = _K8S_EKSA_RELEASE_YM.get(str(version).strip())
+    if ym is None:
+        return None
+    total = ym[0] * 12 + (ym[1] - 1) + STANDARD_SUPPORT_MONTHS
+    end_y, end_m0 = divmod(total, 12)
+    return datetime.date(end_y, end_m0 + 1, calendar.monthrange(end_y, end_m0 + 1)[1])
+
+
+def in_standard_support(version: str, today: datetime.date | None = None) -> bool:
+    """True when the version is community-supported (no license token needed).
+
+    Unknown versions count as in-support — absence from the calendar must not
+    produce a false license warning.
+    """
+    cutoff = _standard_support_cutoff(version)
+    if cutoff is None:
+        return True
+    return (today or datetime.date.today()) <= cutoff
+
+
+def extended_versions_in(supported=None, today: datetime.date | None = None) -> list[str]:
+    """Supported versions currently under extended support (license required)."""
+    today = today or datetime.date.today()
+    return [v for v in (supported or SUPPORTED_K8S_VERSIONS) if not in_standard_support(v, today)]
+
+
+def available_mem_bytes(path: str = "/proc/meminfo") -> int | None:
+    """Host RAM available per MemAvailable; None where /proc doesn't exist."""
+    try:
+        with open(path) as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except Exception:
+        pass
+    return None
 
 
 def cluster_config_yaml(name: str, kubernetes_version: str) -> str:
@@ -209,6 +273,14 @@ def provision(client, *, name: str, region: str, requested_version: str) -> dict
     """
     base_dir = workdir(name, region)
     k8s_version = map_kubernetes_version(requested_version or "")
+    if not in_standard_support(k8s_version):
+        logger.warning(
+            "EKS Anywhere: Kubernetes %s is under EXTENDED support (standard ended %s) — "
+            "creation fails without an enterprise license token; community-supported now: %s",
+            k8s_version,
+            _standard_support_cutoff(k8s_version),
+            ", ".join(v for v in SUPPORTED_K8S_VERSIONS if in_standard_support(v)) or "none",
+        )
     with open(os.path.join(base_dir, f"{name}.yaml"), "w") as f:
         f.write(cluster_config_yaml(name, k8s_version))
 
@@ -273,6 +345,7 @@ def provision(client, *, name: str, region: str, requested_version: str) -> dict
 
     deadline = time.time() + CREATE_TIMEOUT
     failed_for_good = False
+    last_mem_log = 0.0
     try:
         while time.time() < deadline:
             parsed = _read_kubeconfig()
@@ -291,6 +364,21 @@ def provision(client, *, name: str, region: str, requested_version: str) -> dict
                 # ambiguous — the cluster may be healthy on a slow machine)
                 failed_for_good = True
                 raise RuntimeError(f"eksctl-anywhere exited early: {tail}")
+            # host memory watch: an OOM mid-create kills nodes silently and is
+            # the worst failure mode to debug afterwards
+            avail = available_mem_bytes()
+            if avail is not None and time.time() - last_mem_log >= 60:
+                last_mem_log = time.time()
+                if avail < MIN_FREE_MEM_BYTES:
+                    logger.warning(
+                        "EKS Anywhere: provisioning %s with LOW memory — %.1f GiB available (floor %.1f GiB)",
+                        name, avail / 1024**3, MIN_FREE_MEM_BYTES / 1024**3,
+                    )
+                else:
+                    logger.info(
+                        "EKS Anywhere: provisioning %s — %.1f GiB RAM available",
+                        name, avail / 1024**3,
+                    )
             time.sleep(5)
         tail = _log_tail(container)
         raise RuntimeError(f"eksctl-anywhere timed out after {CREATE_TIMEOUT}s: {tail}")

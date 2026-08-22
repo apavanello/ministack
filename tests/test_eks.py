@@ -1601,3 +1601,48 @@ def test_eksa_provision_failure_sweeps_orphans(monkeypatch, tmp_path):
     assert "ministack-eks-anywhere-us-east-1-mgmt" in removed
     assert "mgmt-cp-partial" in removed
     assert "unrelated-nginx" not in removed
+
+
+def test_eksa_standard_support_tier_follows_calendar():
+    """Standard support = release + 14 months (EKS-A lifecycle doc): 1.33
+    (released 2025-06) stays free through 2026-08-31, then needs a license;
+    unknown versions never produce a false license warning."""
+    import datetime as dt
+
+    from ministack.services import eks_anywhere as eksa
+
+    assert eksa.in_standard_support("1.33", today=dt.date(2026, 8, 1)) is True
+    assert eksa.in_standard_support("1.33", today=dt.date(2026, 9, 15)) is False
+    assert eksa._standard_support_cutoff("1.33") == dt.date(2026, 8, 31)
+    # observed live: 1.30 requires a license token on 2026-08-22
+    assert eksa.in_standard_support("1.30", today=dt.date(2026, 8, 22)) is False
+    assert eksa.in_standard_support("1.36", today=dt.date(2026, 8, 22)) is True
+    assert eksa.in_standard_support("99.99") is True  # unknown -> no false warning
+
+
+def test_eksa_extended_versions_in_current_set():
+    """The v0.26.x creatable set splits into community vs extended at call time."""
+    import datetime as dt
+
+    from ministack.services import eks_anywhere as eksa
+
+    ext = eksa.extended_versions_in(today=dt.date(2026, 8, 22))
+    free = [v for v in eksa.SUPPORTED_K8S_VERSIONS if v not in ext]
+    assert ext == ["1.30", "1.31", "1.32"]
+    assert free == ["1.33", "1.34", "1.35", "1.36"]
+
+
+def test_eksa_available_mem_bytes_parses_proc(tmp_path):
+    """MemAvailable comes back in bytes; unreadable/missing /proc yields None
+    instead of raising (macOS dev machines)."""
+    from ministack.services import eks_anywhere as eksa
+
+    proc = tmp_path / "meminfo"
+    proc.write_text(
+        "MemTotal:       32610000 kB\n"
+        "MemFree:         2000000 kB\n"
+        "MemAvailable:   27000000 kB\n"
+    )
+    assert eksa.available_mem_bytes(str(proc)) == 27000000 * 1024
+    missing = tmp_path / "nope"
+    assert eksa.available_mem_bytes(str(missing)) is None
