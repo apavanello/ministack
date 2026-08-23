@@ -829,6 +829,7 @@ end-to-end without any client config.
 | `LAMBDA_DOCKER_NETWORK` | _(unset)_ | Legacy alias for `DOCKER_NETWORK` (Lambda only). Prefer `DOCKER_NETWORK` which covers all services |
 | `LAMBDA_DOCKER_FLAGS` | _(unset)_ | Extra `docker run` flags injected into Lambda containers (matches LocalStack). Supports `-e` / `-v` / `--dns` / `--network` / `--cap-add` / `-m` / `--shm-size` / `--tmpfs` / `--add-host` / `--privileged` / `--read-only`. Useful for TLS proxies, custom CAs, and routed dev networks |
 | `MINISTACK_IMAGE_PREFIX` | _(unset)_ | Private-registry prefix prepended to every nested container image (RDS postgres/mysql/mariadb, ElastiCache redis/memcached, EKS k3s, Lambda runtimes). Testcontainers' `hub.image.name.prefix` is auto-forwarded into this var by the Java/Python modules |
+| `EKS_BACKEND` | `k3s` | EKS cluster backend: `k3s` (default, one 75 MB container per cluster) or `eksanywhere` (experimental — real EKS Anywhere via the Cluster API Docker provider; minutes per cluster, needs 4 CPU / 16 GB RAM / 30 GB disk on the admin machine). Tunables: `EKS_ANYWHERE_RUNNER_IMAGE`, `EKS_ANYWHERE_BINARY_URL`, `EKS_ANYWHERE_KUBERNETES_VERSIONS`, `EKS_ANYWHERE_CREATE_TIMEOUT` |
 | `LAMBDA_WARM_TTL_SECONDS` | `300` | How long an idle warm Lambda container stays in the pool before the reaper evicts it |
 | `LAMBDA_ACCOUNT_CONCURRENCY` | `0` | Account-level concurrent-invocation cap (0 = unbounded). Match real AWS by setting to `1000`. Used to simulate `ConcurrentInvocationLimitExceeded` throttles |
 | `SFN_MOCK_CONFIG` | _(unset)_ | Path to JSON file for Step Functions mock testing; compatible with AWS SFN Local format. Also accepts `LOCALSTACK_SFN_MOCK_CONFIG` |
@@ -1012,6 +1013,38 @@ aws --endpoint-url=http://localhost:4566 eks delete-cluster --name my-cluster
 > **Note:** EKS requires Docker socket access (`-v /var/run/docker.sock:/var/run/docker.sock`) to spawn k3s containers. The k3s image is pulled on first `CreateCluster` call.
 
 > **Security trade-off:** the k3s container is launched with `--privileged`. k3s server mode needs to remount `/sys/fs/cgroup`, which no granular Linux capability set permits — running unprivileged fails with `failed to evacuate root cgroup`. This grants the k3s container significant access on the Docker host. The trade-off is acceptable for local development against an emulator but should be considered before running MiniStack EKS on shared infrastructure. Omitting the Docker socket mount cleanly disables k3s and falls back to a static EKS mock.
+
+### Experimental: EKS Anywhere Backend
+
+Set `EKS_BACKEND=eksanywhere` and `CreateCluster` provisions a real [EKS Anywhere](https://anywhere.eks.amazonaws.com) cluster instead of k3s — the genuine AWS distribution: Cilium CNI, Cluster API, the same EKS-A CRDs that run on vSphere/bare metal.
+
+> Implementation details, live-verified constraints and troubleshooting: [docs/eks-anywhere.md](docs/eks-anywhere.md)
+
+```bash
+EKS_BACKEND=eksanywhere ministack
+
+# In another terminal
+aws --endpoint-url=http://localhost:4566 eks create-cluster \
+  --name my-eksa --role-arn arn:aws:iam::000000000000:role/eks \
+  --resources-vpc-config subnetIds=subnet-1
+
+# CreateCluster returns CREATING while eksctl-anywhere works (minutes); when it
+# flips to ACTIVE, DescribeCluster advertises the kubeconfig's server URL + CA:
+export KUBECONFIG=$STATE_DIR/eks-anywhere/us-east-1/my-eksa/my-eksa/my-eksa-eks-a-cluster.kubeconfig
+kubectl get ns   # capi-system, cilium, eksa-system — real EKS Anywhere namespaces
+```
+
+How it works: MiniStack authors the Docker-provider cluster spec host-side, then runs a helper container (default `docker:29.7-cli`, tunable via `EKS_ANYWHERE_RUNNER_IMAGE`) with your Docker socket mounted. On first use it fetches the official `eksctl` CLI plus the `eksctl-anywhere` plugin (the plugin refuses to run standalone — it must be invoked as `eksctl anywhere ...`); the plugin tarball is sha256-verified against the release manifest, and `EKS_ANYWHERE_BINARY_URL`/`EKA_EKSCTL_URL`-style env vars pin them for air-gapped runs. Because `eksctl-anywhere` spawns its own tool containers mounting the workdir by absolute path, MiniStack mirrors the host directory into the helper at the same path.
+
+The Docker-provider kubeconfig uses `insecure-skip-tls-verify` (no CA payload), so MiniStack extracts the cluster CA from `/etc/kubernetes/pki/ca.crt` inside the kubeadm control-plane container to populate `DescribeCluster.certificateAuthority.data` — `aws eks update-kubeconfig` + kubectl work against it.
+
+Know before you flip the flag:
+
+- **Weight & memory watch** — official admin-machine requirement is 4 CPU / 16 GB RAM / 30 GB disk; each cluster takes minutes (vs seconds on k3s) and spans several containers. MiniStack logs available RAM once a minute during provisioning and warns under the floor (`EKS_ANYWHERE_MIN_FREE_MEM_GB`, default 2).
+- **Versions & licensing** — creatable Kubernetes versions follow the EKS-A release bundles (`EKS_ANYWHERE_KUBERNETES_VERSIONS`, default `1.30–1.36` for v0.26.x). A requested version below/above the set degrades to the nearest supported one and `DescribeCluster.version` reflects that. Support tiers are computed from the EKS-A release calendar (standard = release + 14 months): community-supported versions create without a license, *extended-support* ones fail eksctl validation without an enterprise license token — `CreateCluster` warns upfront with the list of currently-free versions instead of failing 10 minutes in.
+- **No ECR registry mirror** (#1054) and **no IdP restart** — `AssociateIdentityProviderConfig` records state but doesn't inject runtime OIDC flags (that mechanism is k3s-specific).
+- **Delete & reset** — `DeleteCluster` runs the EKS-A delete flow, sweeps leftover child containers by cluster-name substring, and removes the cluster workdir (eks-a refuses a same-name re-create while an old spec exists).
+- **Fallback intact** — no Docker socket or a failed provision still yields an ACTIVE cluster with mock CA + endpoint, exactly like the k3s path.
 
 ### Lambda Warm Starts
 
